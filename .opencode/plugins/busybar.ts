@@ -446,6 +446,9 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
     stopBlink();
   });
 
+  // Draw an initial "ready" state as soon as the plugin loads
+  await sendDraw(buildPayload("opencode", "ready", "idle"));
+
   // ---------------------------------------------------------------------------
   // Helper: redraw current session status (used after clearing permission state)
   // ---------------------------------------------------------------------------
