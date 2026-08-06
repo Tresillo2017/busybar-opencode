@@ -179,6 +179,101 @@ function buildPayload(
 }
 
 // ---------------------------------------------------------------------------
+// Startup animation
+// ---------------------------------------------------------------------------
+//
+// Sequence (total ≈ 700ms):
+//   1-3. A bright scan-line sweeps left→right across the 72px wide display
+//   4.   The scan-line "explodes" into a centred dot grid (···)
+//   5.   "opencode" fades in on row 0, centred
+//   6.   Final idle frame: status dot + "opencode" + "ready"
+
+async function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runStartupAnimation(): Promise<void> {
+  const W = 72;
+  const H = 16;
+  const scanColor = "#FFFFFFFF";
+  const dimColor  = "#444444FF";
+  const accentColor = STATUS_COLORS["running"]!; // bright blue
+
+  // Helper: raw sendDraw with explicit elements (no APP_NAME wrapper needed —
+  // buildPayload adds it; here we build the payload directly)
+  const raw = (elements: DrawElement[]): Promise<void> =>
+    sendDraw({ application_name: APP_NAME, priority: PRIORITY, elements });
+
+  // --- Frames 1-3: scan-line sweeping in 3 steps ---
+  const segW = Math.floor(W / 3); // 24px each segment
+  for (let i = 0; i < 3; i++) {
+    const x = i * segW;
+    await raw([
+      {
+        type: "rectangle",
+        id: "scan",
+        x,
+        y: Math.floor(H / 2) - 1,
+        width: segW,
+        height: 2,
+        border_width: 0,
+        fill: "solid",
+        fill_colors: [scanColor],
+      },
+    ]);
+    await sleep(80);
+  }
+
+  // --- Frame 4: three dots centred on the scan-line ---
+  // Dots at roughly 1/4, 1/2, 3/4 of the width
+  const dotPositions = [15, 34, 53];
+  await raw(
+    dotPositions.map((x, idx) => ({
+      type: "rectangle" as const,
+      id: `dot${idx}`,
+      x,
+      y: Math.floor(H / 2) - 1,
+      width: 4,
+      height: 4,
+      border_width: 0,
+      fill: "solid" as const,
+      fill_colors: [accentColor],
+    })),
+  );
+  await sleep(120);
+
+  // --- Frame 5: "opencode" appears centred on row 0 ---
+  // "opencode" = 8 chars × 5px ≈ 40px wide → centred x = (72-40)/2 = 16
+  await raw([
+    {
+      type: "text",
+      id: "brand",
+      text: "opencode",
+      x: 16,
+      y: 0,
+      font: "small",
+      color: scanColor,
+    },
+    // Keep the dots but dim them
+    ...dotPositions.map((x, idx) => ({
+      type: "rectangle" as const,
+      id: `dot${idx}`,
+      x,
+      y: Math.floor(H / 2) - 1,
+      width: 4,
+      height: 4,
+      border_width: 0,
+      fill: "solid" as const,
+      fill_colors: [dimColor],
+    })),
+  ]);
+  await sleep(180);
+
+  // --- Frame 6: final idle state ---
+  await sendDraw(buildPayload("opencode", "ready", "idle"));
+}
+
+// ---------------------------------------------------------------------------
 // Plugin state
 // ---------------------------------------------------------------------------
 
@@ -446,8 +541,8 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
     stopBlink();
   });
 
-  // Draw an initial "ready" state as soon as the plugin loads
-  await sendDraw(buildPayload("opencode", "ready", "idle"));
+  // Draw a startup animation, then settle on "ready" idle state
+  await runStartupAnimation();
 
   // ---------------------------------------------------------------------------
   // Helper: redraw current session status (used after clearing permission state)
