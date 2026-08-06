@@ -1,0 +1,511 @@
+/**
+ * busybar.ts — OpenCode plugin that drives the BUSY Bar hardware display.
+ *
+ * Events handled:
+ *   session.status  → update status dot + label on display
+ *   permission.asked  → show amber "allow?" on display, enable OK-to-approve
+ *   permission.replied → clear permission state
+ *
+ * Physical input (BUSY Bar WebSocket):
+ *   Encoder CW/CCW  → cycle permission reply options: once → always → reject
+ *   OK button       → send the selected permission reply to OpenCode
+ *
+ * Config (env vars, falls back to these defaults):
+ *   BUSY_BAR_ADDR          http://10.0.4.20
+ *   BUSY_HTTP_PASSWORD     (empty = USB mode, no auth)
+ *   BUSY_APP_NAME          busybar-opencode
+ *   BUSY_DISPLAY_PRIORITY  50
+ */
+
+// ---------------------------------------------------------------------------
+// Types (inline — plugin context cannot import from src/)
+// ---------------------------------------------------------------------------
+
+type PermissionReply = "once" | "always" | "reject";
+type SessionStatusType = "idle" | "busy" | "retry";
+
+type DrawElement =
+  | {
+      type: "rectangle";
+      id: string;
+      x: number; y: number;
+      width: number; height: number;
+      border_width: number;
+      fill: "solid";
+      fill_colors: string[];
+    }
+  | {
+      type: "text";
+      id: string;
+      text: string;
+      x: number; y: number;
+      font: "small";
+      color: string;
+    };
+
+type DrawPayload = {
+  application_name: string;
+  priority: number;
+  elements: DrawElement[];
+};
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+const ADDR     = (process.env["BUSY_BAR_ADDR"]         ?? "http://10.0.4.20").replace(/\/+$/, "");
+const PASSWORD = process.env["BUSY_HTTP_PASSWORD"]      ?? "";
+const APP_NAME = process.env["BUSY_APP_NAME"]           ?? "busybar-opencode";
+const PRIORITY = Number(process.env["BUSY_DISPLAY_PRIORITY"] ?? "50");
+
+// ---------------------------------------------------------------------------
+// Display helpers (mirrors src/display.ts logic)
+// ---------------------------------------------------------------------------
+
+const STATUS_COLORS: Record<string, string> = {
+  idle:      "#888888FF",
+  thinking:  "#B56AFFFF",
+  pending:   "#FFAA00FF",
+  running:   "#36A3FFFF",
+  completed: "#42D77DFF",
+  error:     "#FF5C66FF",
+  busy:      "#36A3FFFF",   // session.status busy → same as running
+  retry:     "#FFAA00FF",   // session.status retry → amber
+};
+
+function trunc(s: string, max: number): string {
+  return s.length <= max ? s : s.slice(0, max - 1) + "~";
+}
+
+async function sendDraw(payload: DrawPayload): Promise<void> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (PASSWORD) headers["X-API-Token"] = PASSWORD;
+  try {
+    await fetch(`${ADDR}/api/display/draw`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Hardware offline — silently ignore
+  }
+}
+
+async function clearDisplay(): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (PASSWORD) headers["X-API-Token"] = PASSWORD;
+  try {
+    await fetch(
+      `${ADDR}/api/display/draw?application_name=${encodeURIComponent(APP_NAME)}`,
+      { method: "DELETE", headers },
+    );
+  } catch {}
+}
+
+function buildPayload(
+  title: string,
+  subtitle: string,
+  statusKey: string,
+): DrawPayload {
+  const color = STATUS_COLORS[statusKey] ?? STATUS_COLORS["idle"]!;
+  const elements: DrawElement[] = [
+    {
+      type: "rectangle",
+      id: "status_dot",
+      x: 0, y: 1, width: 4, height: 4,
+      border_width: 0,
+      fill: "solid",
+      fill_colors: [color],
+    },
+    {
+      type: "text",
+      id: "title",
+      text: trunc(title, 13),
+      x: 6, y: 0,
+      font: "small",
+      color: "#FFFFFFFF",
+    },
+    {
+      type: "text",
+      id: "status",
+      text: trunc(subtitle, 14),
+      x: 0, y: 9,
+      font: "small",
+      color,
+    },
+  ];
+  return { application_name: APP_NAME, priority: PRIORITY, elements };
+}
+
+// ---------------------------------------------------------------------------
+// Plugin state
+// ---------------------------------------------------------------------------
+
+/** Pending permission request for the active session. */
+type PendingPermission = {
+  requestID: string;
+  sessionID: string;
+  permission: string;   // tool name, e.g. "bash"
+  patterns: string[];
+};
+
+let pendingPermission: PendingPermission | null = null;
+
+/** Current reply choice when a permission is pending. */
+const REPLY_OPTIONS: PermissionReply[] = ["once", "always", "reject"];
+let replyIndex = 0;
+
+/** Last known session status per sessionID. */
+const sessionStatus = new Map<string, { type: SessionStatusType; title?: string }>();
+
+/** Most-recently active session ID (for display). */
+let activeSessionId: string | null = null;
+
+// ---------------------------------------------------------------------------
+// Blinking state for "allow?" animation
+// ---------------------------------------------------------------------------
+let blinkTimer: ReturnType<typeof setInterval> | null = null;
+let blinkOn = true;
+
+function startBlink(permission: PendingPermission): void {
+  stopBlink();
+  blinkOn = true;
+  blinkTimer = setInterval(async () => {
+    blinkOn = !blinkOn;
+    const tool = permission.permission;
+    const reply = REPLY_OPTIONS[replyIndex] ?? "once";
+    if (blinkOn) {
+      await sendDraw(buildPayload(tool, `allow? [${reply}]`, "pending"));
+    } else {
+      await sendDraw(buildPayload(tool, `allow? [${reply}]`, "idle"));
+    }
+  }, 600);
+}
+
+function stopBlink(): void {
+  if (blinkTimer !== null) {
+    clearInterval(blinkTimer);
+    blinkTimer = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// BUSY Bar WebSocket input — inlined protobuf + native WebSocket
+// ---------------------------------------------------------------------------
+
+// Protobuf schema (inlined from @busy-app/busy-lib worker bundle)
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const PROTO_SCHEMA: Record<string, any> = {
+  BSB_State: {
+    nested: {
+      StateUpdate: {
+        oneofs: { state: { oneof: ["deviceName","power","brightness","audioVolume","wifi","updateState","updateCheck","timezone","matter","frame","input","timer","ble","autoUpdateState","timerProfiles"] } },
+        fields: {
+          deviceName:   { type: "BSB_Util.StringValue",       id: 1 },
+          power:        { type: "BSB_State.Power",            id: 2 },
+          brightness:   { type: "BSB_State.Brightness",       id: 3 },
+          audioVolume:  { type: "BSB_Util.FloatValue",        id: 4 },
+          wifi:         { type: "BSB_State.Wifi",             id: 5 },
+          updateState:  { type: "BSB_Update.UpdateState",     id: 6 },
+          updateCheck:  { type: "BSB_Update.UpdateCheck",     id: 7 },
+          timezone:     { type: "BSB_Util.StringValue",       id: 8 },
+          matter:       { type: "BSB_State.Matter",           id: 9 },
+          frame:        { type: "BSB_Frame.Frame",            id: 10 },
+          input:        { type: "BSB_Input.InputEvent",       id: 11 },
+          timer:        { type: "BSB_Timer.Timer",            id: 12 },
+          ble:          { type: "BSB_State.Ble",              id: 13 },
+          autoUpdateState: { type: "BSB_Update.AutoUpdateState", id: 14 },
+          timerProfiles:{ type: "BSB_Timer.TimerProfiles",    id: 15 },
+        },
+      },
+      State: {
+        fields: {
+          timestamp: { type: "fixed64", id: 1 },
+          updates:   { rule: "repeated", type: "BSB_State.StateUpdate", id: 2 },
+          error:     { type: "BSB_Error.Error", id: 3 },
+        },
+      },
+      Power:      { fields: { on:        { type: "bool",   id: 1 } } },
+      Brightness: { fields: { value:     { type: "float",  id: 1 } } },
+      Wifi:       { fields: { ssid:      { type: "string", id: 1 }, connected: { type: "bool", id: 2 } } },
+      Matter:     { fields: { enabled:   { type: "bool",   id: 1 } } },
+      Ble:        { fields: { enabled:   { type: "bool",   id: 1 } } },
+    },
+  },
+  BSB_Input: {
+    nested: {
+      Button:        { values: { OK: 0, BACK: 1, START: 2 } },
+      ButtonAction:  { values: { PRESS: 0, RELEASE: 1 } },
+      SwitchPosition:{ values: { BUSY: 0, CUSTOM: 1, OFF: 2, APPS: 3, SETTINGS: 4 } },
+      ButtonEvent:   { fields: { button: { type: "BSB_Input.Button", id: 1 }, action: { type: "BSB_Input.ButtonAction", id: 2 } } },
+      SwitchEvent:   { fields: { position: { type: "BSB_Input.SwitchPosition", id: 1 } } },
+      EncoderEvent:  { fields: { delta: { type: "sint32", id: 1 } } },
+      InputEvent: {
+        oneofs: { event: { oneof: ["buttonEvent","switchEvent","encoderEvent"] } },
+        fields: {
+          buttonEvent:  { type: "BSB_Input.ButtonEvent",  id: 1 },
+          switchEvent:  { type: "BSB_Input.SwitchEvent",  id: 2 },
+          encoderEvent: { type: "BSB_Input.EncoderEvent", id: 3 },
+        },
+      },
+    },
+  },
+  BSB_Error:  { nested: { Error:         { fields: { message: { type: "string", id: 1 }, code: { type: "int32", id: 2 } } } } },
+  BSB_Update: { nested: { UpdateState:   { fields: { available: { type: "bool", id: 1 } } }, UpdateCheck: { fields: { checking: { type: "bool", id: 1 } } }, AutoUpdateState: { fields: { enabled: { type: "bool", id: 1 } } } } },
+  BSB_Timer:  { nested: { Timer: { fields: { seconds: { type: "int32", id: 1 }, running: { type: "bool", id: 2 } } }, TimerProfiles: { fields: { profiles: { rule: "repeated", type: "string", id: 1 } } } } },
+  BSB_Frame:  { nested: { Frame:  { fields: { id: { type: "string", id: 1 } } } } },
+  BSB_Util:   { nested: { StringValue: { fields: { value: { type: "string", id: 1 } } }, FloatValue: { fields: { value: { type: "float", id: 1 } } } } },
+};
+
+const BUTTON_MAP: Record<number, "ok" | "back" | "start"> = { 0: "ok", 1: "back", 2: "start" };
+
+/**
+ * Start listening to the BUSY Bar WebSocket for input events.
+ * Returns a stop() function.
+ *
+ * `onOK`, `onEncoder`, `onBack` callbacks are called for relevant press events.
+ */
+function startBusyBarInput(callbacks: {
+  onOK: () => Promise<void>;
+  onEncoder: (delta: number) => Promise<void>;
+  onBack: () => void;
+}): () => void {
+  // Lazy-import protobufjs (available in the project's node_modules)
+  // We do a dynamic require at runtime to keep the plugin file self-contained.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  let StateType: { decode: (buf: Uint8Array) => unknown; toObject: (msg: unknown, opts: unknown) => unknown } | null = null;
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const protobuf = require("protobufjs") as typeof import("protobufjs");
+    const root = protobuf.Root.fromJSON({ nested: PROTO_SCHEMA });
+    StateType = root.lookupType("BSB_State.State") as unknown as typeof StateType;
+  } catch {
+    // protobufjs not available — no physical input, but display still works
+    return () => {};
+  }
+
+  const wsUrl = (() => {
+    const base = ADDR.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
+    const auth = PASSWORD ? `?x-api-token=${encodeURIComponent(PASSWORD)}` : "";
+    return `${base}/api/status/ws${auth}`;
+  })();
+
+  let ws: WebSocket | null = null;
+  let stopped = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function connect(): void {
+    if (stopped) return;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+    ws.binaryType = "arraybuffer";
+
+    ws.onmessage = (ev: MessageEvent) => {
+      if (!(ev.data instanceof ArrayBuffer) || !StateType) return;
+      let obj: { updates?: Array<{ state?: string; input?: { event?: string; buttonEvent?: { button?: number; action?: number }; encoderEvent?: { delta?: number } } }> };
+      try {
+        const decoded = StateType.decode(new Uint8Array(ev.data));
+        obj = StateType.toObject(decoded, { defaults: false }) as typeof obj;
+      } catch {
+        return;
+      }
+      for (const update of obj.updates ?? []) {
+        if (update.state !== "input" || !update.input) continue;
+        const inp = update.input;
+        if (inp.event === "buttonEvent" && inp.buttonEvent) {
+          if (inp.buttonEvent.action !== 0) continue; // only PRESS
+          const btn = BUTTON_MAP[inp.buttonEvent.button ?? -1];
+          if (btn === "ok")   void callbacks.onOK();
+          if (btn === "back") callbacks.onBack();
+        } else if (inp.event === "encoderEvent" && inp.encoderEvent) {
+          const delta = inp.encoderEvent.delta ?? 0;
+          if (delta !== 0) void callbacks.onEncoder(delta);
+        }
+      }
+    };
+
+    ws.onclose = (ev: CloseEvent) => {
+      ws = null;
+      if (ev.code === 3000) return; // auth failure — don't reconnect
+      scheduleReconnect();
+    };
+
+    ws.onerror = () => {};
+  }
+
+  function scheduleReconnect(): void {
+    if (!stopped) {
+      reconnectTimer = setTimeout(connect, 4000);
+    }
+  }
+
+  connect();
+
+  return () => {
+    stopped = true;
+    if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+    ws?.close();
+    ws = null;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Plugin entry point
+// ---------------------------------------------------------------------------
+
+export default async ({ client }: { client: { permission: { reply: (opts: { requestID: string; reply: PermissionReply }) => Promise<void> } } }) => {
+  // Start BUSY Bar WebSocket input listener
+  const stopInput = startBusyBarInput({
+    onOK: async () => {
+      // If a permission is pending, send the current reply choice
+      if (pendingPermission) {
+        const reply = REPLY_OPTIONS[replyIndex] ?? "once";
+        try {
+          await client.permission.reply({ requestID: pendingPermission.requestID, reply });
+        } catch {
+          // OpenCode may have already replied / session gone
+        }
+        // Optimistically clear local state; permission.replied event will confirm
+        stopBlink();
+        pendingPermission = null;
+        replyIndex = 0;
+        // Redraw with last known session status
+        await _redrawCurrent();
+      }
+    },
+    onEncoder: async (delta: number) => {
+      if (!pendingPermission) return;
+      const dir = delta > 0 ? 1 : -1;
+      replyIndex = ((replyIndex + dir) % REPLY_OPTIONS.length + REPLY_OPTIONS.length) % REPLY_OPTIONS.length;
+      // Immediately update the blink label with new choice
+      const reply = REPLY_OPTIONS[replyIndex] ?? "once";
+      await sendDraw(buildPayload(pendingPermission.permission, `allow? [${reply}]`, "pending"));
+    },
+    onBack: () => {
+      // BACK while permission pending = reject (without sending — user can use OK)
+      if (pendingPermission) {
+        replyIndex = REPLY_OPTIONS.indexOf("reject");
+        const reply = REPLY_OPTIONS[replyIndex] ?? "reject";
+        void sendDraw(buildPayload(pendingPermission.permission, `allow? [${reply}]`, "error"));
+      }
+    },
+  });
+
+  // Cleanup on process exit
+  process.on("exit", () => {
+    stopInput();
+    stopBlink();
+  });
+
+  // ---------------------------------------------------------------------------
+  // Helper: redraw current session status (used after clearing permission state)
+  // ---------------------------------------------------------------------------
+  async function _redrawCurrent(): Promise<void> {
+    if (!activeSessionId) return;
+    const info = sessionStatus.get(activeSessionId);
+    if (!info) return;
+    const title = info.title ?? activeSessionId.slice(0, 12);
+    const statusKey = info.type === "busy" ? "running" : info.type === "retry" ? "pending" : "idle";
+    const label = info.type === "busy" ? "working" : info.type === "retry" ? "retrying" : "waiting";
+    await sendDraw(buildPayload(title, label, statusKey));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Event handler
+  // ---------------------------------------------------------------------------
+  return {
+    event: async ({ event }: { event: { type: string; properties?: Record<string, unknown> } }) => {
+      // ---- session.status ------------------------------------------------
+      if (event.type === "session.status") {
+        const props = event.properties as {
+          sessionID: string;
+          status: { type: SessionStatusType; attempt?: number; message?: string };
+          title?: string;
+        } | undefined;
+        if (!props) return;
+
+        const { sessionID, status } = props;
+        activeSessionId = sessionID;
+        sessionStatus.set(sessionID, { type: status.type, title: props.title });
+
+        // Don't overwrite a pending-permission display for the same session
+        if (pendingPermission?.sessionID === sessionID) return;
+
+        const title = props.title ?? sessionID.slice(0, 12);
+        let statusKey: string;
+        let label: string;
+        if (status.type === "busy") {
+          statusKey = "running";
+          label = "working";
+        } else if (status.type === "retry") {
+          statusKey = "pending";
+          label = `retry ${status.attempt ?? ""}`.trim();
+        } else {
+          statusKey = "idle";
+          label = "waiting";
+        }
+        await sendDraw(buildPayload(title, label, statusKey));
+        return;
+      }
+
+      // ---- session.idle (some versions emit this instead of session.status idle) --
+      if (event.type === "session.idle") {
+        const props = event.properties as { sessionID: string } | undefined;
+        if (!props) return;
+        const { sessionID } = props;
+        const prev = sessionStatus.get(sessionID);
+        sessionStatus.set(sessionID, { type: "idle", title: prev?.title });
+        if (pendingPermission?.sessionID === sessionID) return;
+        const title = prev?.title ?? sessionID.slice(0, 12);
+        await sendDraw(buildPayload(title, "waiting", "idle"));
+        return;
+      }
+
+      // ---- permission.asked ---------------------------------------------
+      if (event.type === "permission.asked") {
+        const props = event.properties as {
+          id: string;
+          sessionID: string;
+          permission: string;
+          patterns: string[];
+        } | undefined;
+        if (!props) return;
+
+        activeSessionId = props.sessionID;
+        replyIndex = 0; // default to "once"
+        pendingPermission = {
+          requestID: props.id,
+          sessionID: props.sessionID,
+          permission: props.permission,
+          patterns: props.patterns,
+        };
+
+        const reply = REPLY_OPTIONS[replyIndex] ?? "once";
+        await sendDraw(buildPayload(props.permission, `allow? [${reply}]`, "pending"));
+        startBlink(pendingPermission);
+        return;
+      }
+
+      // ---- permission.replied -------------------------------------------
+      if (event.type === "permission.replied") {
+        const props = event.properties as {
+          requestID?: string;
+          sessionID?: string;
+        } | undefined;
+        // Clear if the reply matches our tracked permission
+        if (!props?.requestID || pendingPermission?.requestID === props.requestID) {
+          stopBlink();
+          pendingPermission = null;
+          replyIndex = 0;
+          await _redrawCurrent();
+        }
+        return;
+      }
+    },
+  };
+};
