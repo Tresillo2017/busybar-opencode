@@ -124,7 +124,7 @@ Install the busybar-opencode OpenCode plugin in this project.
 Steps:
 1. Create the directory .opencode/plugins/ if it does not exist.
 2. Download the plugin file from:
-   https://raw.githubusercontent.com/YOUR_ORG/busybar-opencode/main/.opencode/plugins/busybar.ts
+   https://raw.githubusercontent.com/Tresillo2017/busybar-opencode/main/.opencode/plugins/busybar.ts
    and save it as .opencode/plugins/busybar.ts
 3. Check if protobufjs is already in node_modules. If not, run:
    npm install protobufjs   (or bun add protobufjs if this project uses Bun)
@@ -138,7 +138,7 @@ Steps:
 Do not modify any existing source files. Do not commit anything.
 ```
 
-> Replace `YOUR_ORG` with the actual GitHub org/user before sharing.
+
 
 ## How it works
 
