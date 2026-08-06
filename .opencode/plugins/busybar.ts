@@ -102,12 +102,38 @@ async function clearDisplay(): Promise<void> {
   } catch {}
 }
 
+// ---------------------------------------------------------------------------
+// Todo count rendering
+// ---------------------------------------------------------------------------
+//
+// Display is 72px wide, "small" font ≈ 5px per char.
+// Row 1 (y=9) layout:
+//   Left:  status/tool label  (up to ~10 chars before the todo badge)
+//   Right: "■N" todo badge right-aligned (N = pending+in_progress count)
+//          Hidden when count is 0.
+//
+// "small" font char width ≈ 5px → right-align x = 72 - (chars * 5)
+// Badge format: "■N" for 1-9, "■9+" for 10+
+// Badge color: dim grey when idle, white when there are todos
+
+function todoBadge(count: number): string | null {
+  if (count <= 0) return null;
+  return count <= 9 ? `■${count}` : "■9+";
+}
+
 function buildPayload(
   title: string,
   subtitle: string,
   statusKey: string,
+  todoCount = 0,
 ): DrawPayload {
   const color = STATUS_COLORS[statusKey] ?? STATUS_COLORS["idle"]!;
+  const badge = todoBadge(todoCount);
+
+  // With badge: shorten subtitle so it doesn't overlap ("■N" = 2 chars = ~10px + gap)
+  // Available left chars ≈ (72 - 12) / 5 = ~12 chars; without badge full 14
+  const subtitleMax = badge ? 10 : 14;
+
   const elements: DrawElement[] = [
     {
       type: "rectangle",
@@ -128,12 +154,27 @@ function buildPayload(
     {
       type: "text",
       id: "status",
-      text: trunc(subtitle, 14),
+      text: trunc(subtitle, subtitleMax),
       x: 0, y: 9,
       font: "small",
       color,
     },
   ];
+
+  if (badge) {
+    // Right-align: each small-font char ≈ 5px wide; badge is 2-3 chars
+    const badgeX = Math.max(0, 72 - badge.length * 5);
+    elements.push({
+      type: "text",
+      id: "todo_count",
+      text: badge,
+      x: badgeX,
+      y: 9,
+      font: "small",
+      color: "#FFCC44FF",  // warm amber — distinct from status, easy to spot
+    });
+  }
+
   return { application_name: APP_NAME, priority: PRIORITY, elements };
 }
 
@@ -160,6 +201,9 @@ const sessionStatus = new Map<string, { type: SessionStatusType; title?: string 
 
 /** Most-recently active session ID (for display). */
 let activeSessionId: string | null = null;
+
+/** Pending todo count per sessionID (pending + in_progress items). */
+const sessionTodoCounts = new Map<string, number>();
 
 // ---------------------------------------------------------------------------
 // Blinking state for "allow?" animation
@@ -412,7 +456,8 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
     const title = info.title ?? activeSessionId.slice(0, 12);
     const statusKey = info.type === "busy" ? "running" : info.type === "retry" ? "pending" : "idle";
     const label = info.type === "busy" ? "working" : info.type === "retry" ? "retrying" : "waiting";
-    await sendDraw(buildPayload(title, label, statusKey));
+    const todoCount = sessionTodoCounts.get(activeSessionId) ?? 0;
+    await sendDraw(buildPayload(title, label, statusKey, todoCount));
   }
 
   // ---------------------------------------------------------------------------
@@ -449,7 +494,7 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
           statusKey = "idle";
           label = "waiting";
         }
-        await sendDraw(buildPayload(title, label, statusKey));
+        await sendDraw(buildPayload(title, label, statusKey, sessionTodoCounts.get(sessionID) ?? 0));
         return;
       }
 
@@ -462,7 +507,7 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
         sessionStatus.set(sessionID, { type: "idle", title: prev?.title });
         if (pendingPermission?.sessionID === sessionID) return;
         const title = prev?.title ?? sessionID.slice(0, 12);
-        await sendDraw(buildPayload(title, "waiting", "idle"));
+        await sendDraw(buildPayload(title, "waiting", "idle", sessionTodoCounts.get(sessionID) ?? 0));
         return;
       }
 
@@ -503,6 +548,44 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
           pendingPermission = null;
           replyIndex = 0;
           await _redrawCurrent();
+        }
+        return;
+      }
+
+      // ---- message.part.updated (todo count via todowrite tool) -----------
+      if (event.type === "message.part.updated") {
+        const props = event.properties as {
+          sessionID?: string;
+          part?: {
+            tool?: string;
+            state?: {
+              status?: string;
+              metadata?: {
+                todos?: Array<{ status?: string }>;
+              };
+            };
+          };
+        } | undefined;
+
+        if (
+          props?.part?.tool === "todowrite" &&
+          props.part.state?.status === "completed" &&
+          props.part.state.metadata?.todos
+        ) {
+          const sessionID = props.sessionID;
+          if (!sessionID) return;
+
+          const todos = props.part.state.metadata.todos;
+          const remaining = todos.filter(
+            (t) => t.status === "pending" || t.status === "in_progress",
+          ).length;
+
+          sessionTodoCounts.set(sessionID, remaining);
+
+          // Update active session display if it matches
+          if (sessionID === activeSessionId && pendingPermission?.sessionID !== sessionID) {
+            await _redrawCurrent();
+          }
         }
         return;
       }
