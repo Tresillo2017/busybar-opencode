@@ -39,8 +39,12 @@ type DrawElement =
       id: string;
       text: string;
       x: number; y: number;
-      font: "small";
+      font: "tiny" | "small";
       color: string;
+      width?: number;
+      scroll_rate?: number;
+      scroll_start_delay?: number;
+      scroll_repeat_delay?: number;
     };
 
 type DrawPayload = {
@@ -63,14 +67,14 @@ const PRIORITY = Number(process.env["BUSY_DISPLAY_PRIORITY"] ?? "50");
 // ---------------------------------------------------------------------------
 
 const STATUS_COLORS: Record<string, string> = {
-  idle:      "#888888FF",
-  thinking:  "#B56AFFFF",
-  pending:   "#FFAA00FF",
-  running:   "#36A3FFFF",
-  completed: "#42D77DFF",
-  error:     "#FF5C66FF",
-  busy:      "#36A3FFFF",   // session.status busy → same as running
-  retry:     "#FFAA00FF",   // session.status retry → amber
+  idle:      "#F2F4F7FF",   // busybar-codex idle white
+  thinking:  "#36A3FFFF",   // blue — same as codex "thinking"
+  pending:   "#FFB547FF",   // amber — permission waiting (codex "input")
+  running:   "#36A3FFFF",   // blue — tool running
+  completed: "#42D77DFF",   // green — done
+  error:     "#FF5C66FF",   // red
+  busy:      "#36A3FFFF",   // session.status busy → blue
+  retry:     "#FFB547FF",   // session.status retry → amber
 };
 
 function trunc(s: string, max: number): string {
@@ -103,18 +107,33 @@ async function clearDisplay(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Todo count rendering
+// Display layout (inspired by busybar-codex)
 // ---------------------------------------------------------------------------
 //
-// Display is 72px wide, "small" font ≈ 5px per char.
-// Row 1 (y=9) layout:
-//   Left:  status/tool label  (up to ~10 chars before the todo badge)
-//   Right: "■N" todo badge right-aligned (N = pending+in_progress count)
-//          Hidden when count is 0.
+// Front display: 72×16px
 //
-// "small" font char width ≈ 5px → right-align x = 72 - (chars * 5)
-// Badge format: "■N" for 1-9, "■9+" for 10+
-// Badge color: dim grey when idle, white when there are todos
+//   ┌──┬──────────────────────────────────────────────┐
+//   │▌ │ WAITING       ← "tiny" font, status color    │  y=1
+//   │▌ │ Session title ← "small" font, white, scroll  │  y=8
+//   └──┴──────────────────────────────────────────────┘
+//   x=0  x=5
+//
+//   Left 3px column: solid status-color signal bar (full height, 16px)
+//   Row 0 (y=1): status label, "tiny" font, status color
+//   Row 1 (y=8): session title, "small" font, white — auto-scrolls if long
+//   Optional todo badge: "■N" right-aligned in amber on row 1
+//
+// Status label map
+const STATUS_LABELS: Record<string, string> = {
+  idle:      "WAITING",
+  busy:      "WORKING",
+  running:   "WORKING",
+  thinking:  "THINKING",
+  pending:   "ALLOW?",
+  completed: "DONE",
+  retry:     "RETRY",
+  error:     "ERROR",
+};
 
 function todoBadge(count: number): string | null {
   if (count <= 0) return null;
@@ -128,50 +147,44 @@ function buildPayload(
   todoCount = 0,
 ): DrawPayload {
   const color = STATUS_COLORS[statusKey] ?? STATUS_COLORS["idle"]!;
+  // subtitle is used as override label when provided (e.g. "allow? [once]"),
+  // otherwise fall back to the standard STATUS_LABELS entry
+  const label = subtitle ? subtitle.toUpperCase().slice(0, 14) : (STATUS_LABELS[statusKey] ?? "WAITING");
   const badge = todoBadge(todoCount);
 
-  // With badge: shorten subtitle so it doesn't overlap ("■N" = 2 chars = ~10px + gap)
-  // Available left chars ≈ (72 - 12) / 5 = ~12 chars; without badge full 14
-  const subtitleMax = badge ? 10 : 14;
-
   const elements: DrawElement[] = [
-    {
-      type: "rectangle",
-      id: "status_dot",
-      x: 0, y: 1, width: 4, height: 4,
-      border_width: 0,
-      fill: "solid",
-      fill_colors: [color],
-    },
-    {
-      type: "text",
-      id: "title",
-      text: trunc(title, 13),
-      x: 6, y: 0,
-      font: "small",
-      color: "#FFFFFFFF",
-    },
-    {
-      type: "text",
-      id: "status",
-      text: trunc(subtitle, subtitleMax),
-      x: 0, y: 9,
-      font: "small",
-      color,
-    },
+    // Dark background
+    { type: "rectangle", id: "bg",
+      x: 0, y: 0, width: 72, height: 16,
+      border_width: 0, fill: "solid", fill_colors: ["#05070AFF"] },
+    // Left signal bar — 3px wide, full height, status colour
+    { type: "rectangle", id: "signal",
+      x: 0, y: 0, width: 3, height: 16,
+      border_width: 0, fill: "solid", fill_colors: [color] },
+    // Status label — top row
+    { type: "text", id: "label",
+      text: label,
+      x: 5, y: 1,
+      font: "tiny", color,
+      width: 66 },
+    // Session title — bottom row, scrolls if long
+    { type: "text", id: "title",
+      text: trunc(title, 120),
+      x: 5, y: 8,
+      font: "small", color: "#F5F7FAFF",
+      width: badge ? 55 : 66,
+      scroll_rate: 420,
+      scroll_start_delay: 900,
+      scroll_repeat_delay: 1400 },
   ];
 
   if (badge) {
-    // Right-align: each small-font char ≈ 5px wide; badge is 2-3 chars
-    const badgeX = Math.max(0, 72 - badge.length * 5);
+    const badgeX = Math.max(58, 72 - badge.length * 5);
     elements.push({
-      type: "text",
-      id: "todo_count",
+      type: "text", id: "todo_badge",
       text: badge,
-      x: badgeX,
-      y: 9,
-      font: "small",
-      color: "#FFCC44FF",  // warm amber — distinct from status, easy to spot
+      x: badgeX, y: 8,
+      font: "small", color: "#FFCC44FF",
     });
   }
 
@@ -183,15 +196,11 @@ function buildPayload(
 // ---------------------------------------------------------------------------
 //
 // Sequence (total ≈ 480ms):
-//   1–4. Loading bar grows left→right in 4 steps (blue fill, grey track behind it)
-//   5.   Full bar + "opencode" title fades in (white text)
-//   6.   Final idle frame: status dot + "opencode" + "ready"
+//   1–4. Loading bar grows left→right in 4 steps on dark background
+//   5.   Full bar + "opencode" title appears (white text, tiny status label)
+//   6.   Final idle frame via buildPayload() — matches normal display style
 //
-// Design principles (informed by firmware source):
-//   - Each frame sends ALL visible elements — the API replaces the whole screen
-//   - "small" font ≈ 6px/char wide × 7px tall on the 72×16px display
-//   - Keep it simple and high-contrast so it looks clean on the LED matrix
-//   - The loading bar sits in the bottom 3px (y=13) so text rows are uncluttered
+// Consistent with the new dark-bg + signal-bar layout.
 
 async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -199,23 +208,27 @@ async function sleep(ms: number): Promise<void> {
 
 async function runStartupAnimation(): Promise<void> {
   const W = 72;
-  const white  = "#FFFFFFFF";
   const blue   = STATUS_COLORS["running"]!;   // #36A3FFFF
-  const dim    = "#333344FF";                  // dark track behind progress bar
-  const barY   = 13;                           // bottom 3px row for the loading bar
+  const dim    = "#1A1E28FF";                  // subtle track on dark bg
+  const barY   = 13;
   const barH   = 3;
+  const bg     = "#05070AFF";
+  const white  = "#F5F7FAFF";
 
   const raw = (elements: DrawElement[]): Promise<void> =>
     sendDraw({ application_name: APP_NAME, priority: PRIORITY, elements });
 
-  // Helper: progress bar frame — track + filled portion + optional text line
+  // Helper: progress bar frame with consistent dark background
   const progressFrame = async (
     fillFraction: number,
-    label?: string,
+    showText = false,
   ): Promise<void> => {
     const filled = Math.round(W * fillFraction);
     const elems: DrawElement[] = [
-      // Dark track (full width)
+      // Dark background
+      { type: "rectangle", id: "bg", x: 0, y: 0, width: W, height: 16,
+        border_width: 0, fill: "solid", fill_colors: [bg] },
+      // Progress track
       { type: "rectangle", id: "track", x: 0, y: barY, width: W, height: barH,
         border_width: 0, fill: "solid", fill_colors: [dim] },
     ];
@@ -225,27 +238,32 @@ async function runStartupAnimation(): Promise<void> {
           border_width: 0, fill: "solid", fill_colors: [blue] },
       );
     }
-    if (label) {
-      // "opencode" (8 chars × 6px ≈ 48px) centred on 72px → x=12; y=1 for top row
+    if (showText) {
+      // Status label row (tiny font, blue)
       elems.push(
-        { type: "text", id: "brand", text: "opencode", x: 12, y: 1,
-          font: "small", color: label === "dim" ? dim : white },
+        { type: "text", id: "label", text: "LOADING",
+          x: 5, y: 1, font: "tiny", color: blue, width: 66 },
+      );
+      // Title row (small font, white)
+      elems.push(
+        { type: "text", id: "title", text: "opencode",
+          x: 5, y: 8, font: "small", color: white, width: 66 },
       );
     }
     await raw(elems);
   };
 
-  // Frames 1–4: loading bar grows in four equal steps (~80ms each)
+  // Frames 1–4: loading bar grows (no text yet)
   await progressFrame(0.25);   await sleep(80);
   await progressFrame(0.50);   await sleep(80);
   await progressFrame(0.75);   await sleep(80);
   await progressFrame(1.00);   await sleep(80);
 
-  // Frame 5: full bar + bright "opencode" title
-  await progressFrame(1.00, "bright");
-  await sleep(100);
+  // Frame 5: full bar + "LOADING / opencode" text
+  await progressFrame(1.00, true);
+  await sleep(120);
 
-  // Frame 6: final idle state — status dot + title + "ready"
+  // Frame 6: final idle state — standard display style
   await sendDraw(buildPayload("opencode", "ready", "idle"));
 }
 
@@ -262,6 +280,9 @@ type PendingPermission = {
 };
 
 let pendingPermission: PendingPermission | null = null;
+
+/** Prevents double-firing the OK handler while a reply is in-flight. */
+let awaitingReply = false;
 
 /** Current reply choice when a permission is pending. */
 const REPLY_OPTIONS: PermissionReply[] = ["once", "always", "reject"];
@@ -477,24 +498,25 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
   // Start BUSY Bar WebSocket input listener
   const stopInput = startBusyBarInput({
     onOK: async () => {
-      // If a permission is pending, send the current reply choice
-      if (pendingPermission) {
-        const reply = REPLY_OPTIONS[replyIndex] ?? "once";
-        try {
-          await client.permission.reply({ requestID: pendingPermission.requestID, reply });
-        } catch {
-          // OpenCode may have already replied / session gone
-        }
-        // Optimistically clear local state; permission.replied event will confirm
-        stopBlink();
-        pendingPermission = null;
-        replyIndex = 0;
-        // Redraw with last known session status
-        await _redrawCurrent();
+      // Only fire when a permission is genuinely pending and not already in-flight
+      if (!pendingPermission || awaitingReply) return;
+      awaitingReply = true;
+      const reply = REPLY_OPTIONS[replyIndex] ?? "once";
+      try {
+        await client.permission.reply({ requestID: pendingPermission.requestID, reply });
+      } catch {
+        // OpenCode may have already replied / session gone — treat as success
       }
+      // Optimistically clear local state; permission.replied event will confirm
+      stopBlink();
+      pendingPermission = null;
+      awaitingReply = false;
+      replyIndex = 0;
+      // Redraw with last known session status
+      await _redrawCurrent();
     },
     onEncoder: async (delta: number) => {
-      if (!pendingPermission) return;
+      if (!pendingPermission || awaitingReply) return;
       const dir = delta > 0 ? 1 : -1;
       replyIndex = ((replyIndex + dir) % REPLY_OPTIONS.length + REPLY_OPTIONS.length) % REPLY_OPTIONS.length;
       // Immediately update the blink label with new choice
@@ -502,12 +524,11 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
       await sendDraw(buildPayload(pendingPermission.permission, `allow? [${reply}]`, "pending"));
     },
     onBack: () => {
-      // BACK while permission pending = reject (without sending — user can use OK)
-      if (pendingPermission) {
-        replyIndex = REPLY_OPTIONS.indexOf("reject");
-        const reply = REPLY_OPTIONS[replyIndex] ?? "reject";
-        void sendDraw(buildPayload(pendingPermission.permission, `allow? [${reply}]`, "error"));
-      }
+      // BACK while permission pending = select "reject" (user still needs OK to confirm)
+      if (!pendingPermission || awaitingReply) return;
+      replyIndex = REPLY_OPTIONS.indexOf("reject");
+      const reply = REPLY_OPTIONS[replyIndex] ?? "reject";
+      void sendDraw(buildPayload(pendingPermission.permission, `allow? [${reply}]`, "error"));
     },
   });
 
@@ -624,6 +645,7 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
         if (!props?.requestID || pendingPermission?.requestID === props.requestID) {
           stopBlink();
           pendingPermission = null;
+          awaitingReply = false;
           replyIndex = 0;
           await _redrawCurrent();
         }
