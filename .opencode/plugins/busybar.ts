@@ -182,14 +182,16 @@ function buildPayload(
 // Startup animation
 // ---------------------------------------------------------------------------
 //
-// Sequence (total ≈ 530ms):
-//   1. Full-width white 2px bar across the vertical centre
-//   2. Bar "collapses" to the centre — two mirror-image bars closing in
-//   3. "opencode" text appears centred (both rows), no dot
-//   4. Final idle frame: status dot + "opencode" + "ready"
+// Sequence (total ≈ 480ms):
+//   1–4. Loading bar grows left→right in 4 steps (blue fill, grey track behind it)
+//   5.   Full bar + "opencode" title fades in (white text)
+//   6.   Final idle frame: status dot + "opencode" + "ready"
 //
-// Each frame redraws EVERYTHING it wants visible (the API replaces the whole
-// screen on each POST — elements do not accumulate across calls).
+// Design principles (informed by firmware source):
+//   - Each frame sends ALL visible elements — the API replaces the whole screen
+//   - "small" font ≈ 6px/char wide × 7px tall on the 72×16px display
+//   - Keep it simple and high-contrast so it looks clean on the LED matrix
+//   - The loading bar sits in the bottom 3px (y=13) so text rows are uncluttered
 
 async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -197,43 +199,53 @@ async function sleep(ms: number): Promise<void> {
 
 async function runStartupAnimation(): Promise<void> {
   const W = 72;
-  const H = 16;
-  const midY = Math.floor(H / 2) - 1; // y=7 — vertical centre of 16px display
-  const white = "#FFFFFFFF";
-  const blue  = STATUS_COLORS["running"]!; // #36A3FFFF
+  const white  = "#FFFFFFFF";
+  const blue   = STATUS_COLORS["running"]!;   // #36A3FFFF
+  const dim    = "#333344FF";                  // dark track behind progress bar
+  const barY   = 13;                           // bottom 3px row for the loading bar
+  const barH   = 3;
 
   const raw = (elements: DrawElement[]): Promise<void> =>
     sendDraw({ application_name: APP_NAME, priority: PRIORITY, elements });
 
-  // Frame 1: full-width 2px white bar
-  await raw([
-    { type: "rectangle", id: "bar", x: 0, y: midY, width: W, height: 2,
-      border_width: 0, fill: "solid", fill_colors: [white] },
-  ]);
+  // Helper: progress bar frame — track + filled portion + optional text line
+  const progressFrame = async (
+    fillFraction: number,
+    label?: string,
+  ): Promise<void> => {
+    const filled = Math.round(W * fillFraction);
+    const elems: DrawElement[] = [
+      // Dark track (full width)
+      { type: "rectangle", id: "track", x: 0, y: barY, width: W, height: barH,
+        border_width: 0, fill: "solid", fill_colors: [dim] },
+    ];
+    if (filled > 0) {
+      elems.push(
+        { type: "rectangle", id: "fill", x: 0, y: barY, width: filled, height: barH,
+          border_width: 0, fill: "solid", fill_colors: [blue] },
+      );
+    }
+    if (label) {
+      // "opencode" (8 chars × 6px ≈ 48px) centred on 72px → x=12; y=1 for top row
+      elems.push(
+        { type: "text", id: "brand", text: "opencode", x: 12, y: 1,
+          font: "small", color: label === "dim" ? dim : white },
+      );
+    }
+    await raw(elems);
+  };
+
+  // Frames 1–4: loading bar grows in four equal steps (~80ms each)
+  await progressFrame(0.25);   await sleep(80);
+  await progressFrame(0.50);   await sleep(80);
+  await progressFrame(0.75);   await sleep(80);
+  await progressFrame(1.00);   await sleep(80);
+
+  // Frame 5: full bar + bright "opencode" title
+  await progressFrame(1.00, "bright");
   await sleep(100);
 
-  // Frame 2: bar collapses — two halves moving toward the centre.
-  // Left half shrinks (right edge moves left), right half shrinks (left edge moves right).
-  // Show them at 40% width so there's clearly a gap in the middle.
-  const halfW = Math.floor(W * 0.4); // 28px each side
-  await raw([
-    { type: "rectangle", id: "bar_l", x: 0, y: midY, width: halfW, height: 2,
-      border_width: 0, fill: "solid", fill_colors: [blue] },
-    { type: "rectangle", id: "bar_r", x: W - halfW, y: midY, width: halfW, height: 2,
-      border_width: 0, fill: "solid", fill_colors: [blue] },
-  ]);
-  await sleep(100);
-
-  // Frame 3: "opencode" centred on row 0, "ready" centred on row 1.
-  // "small" font ≈ 5px/char + 1px gap → "opencode" (8 chars) ≈ 40px wide, centre x=16
-  // "ready" (5 chars) ≈ 25px, centre x=23
-  await raw([
-    { type: "text", id: "brand", text: "opencode", x: 16, y: 0, font: "small", color: white },
-    { type: "text", id: "sub",   text: "ready",    x: 23, y: 9, font: "small", color: blue  },
-  ]);
-  await sleep(130);
-
-  // Frame 4: final idle state — status dot + title + subtitle
+  // Frame 6: final idle state — status dot + title + "ready"
   await sendDraw(buildPayload("opencode", "ready", "idle"));
 }
 
@@ -499,10 +511,14 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
     },
   });
 
-  // Cleanup on process exit
+  // Cleanup on process exit — clear the display so the bar closes
   process.on("exit", () => {
     stopInput();
     stopBlink();
+    // clearDisplay is async but exit handlers must be synchronous.
+    // Fire-and-forget: the HTTP request races with process death;
+    // most of the time it completes before the event-loop drains.
+    void clearDisplay();
   });
 
   // Draw a startup animation, then settle on "ready" idle state
