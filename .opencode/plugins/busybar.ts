@@ -114,13 +114,12 @@ async function clearDisplay(): Promise<void> {
 //
 // Front display: 72×16px
 //
-//   ┌──┬──────────────────────────────────────────────┐
-//   │▌ │ WAITING       ← "tiny" font, status color    │  y=1
-//   │▌ │ Session title ← "small" font, white, scroll  │  y=8
-//   └──┴──────────────────────────────────────────────┘
-//   x=0  x=5
+//   ┌──────────────────────────────────────────────────┐
+//   │ WAITING       ← "tiny" font, status color        │  y=1
+//   │ Session title ← "small" font, white, scroll      │  y=8
+//   └──────────────────────────────────────────────────┘
+//   x=2
 //
-//   Left 3px column: solid status-color signal bar (full height, 16px)
 //   Row 0 (y=1): status label, "tiny" font, status color
 //   Row 1 (y=8): session title, "small" font, white — auto-scrolls if long
 //   Optional todo badge: "■N" right-aligned in amber on row 1
@@ -159,22 +158,18 @@ function buildPayload(
     { type: "rectangle", id: "bg", display: "front",
       x: 0, y: 0, width: 72, height: 16,
       border_width: 0, fill: "solid", fill_colors: ["#05070AFF"] },
-    // Left signal bar — 3px wide, full height, status colour
-    { type: "rectangle", id: "signal", display: "front",
-      x: 0, y: 0, width: 3, height: 16,
-      border_width: 0, fill: "solid", fill_colors: [color] },
     // Status label — top row
     { type: "text", id: "label", display: "front",
       text: label,
-      x: 5, y: 1,
+      x: 2, y: 1,
       font: "tiny", color,
-      width: 66 },
+      width: 70 },
     // Session title — bottom row, scrolls if long
     { type: "text", id: "title", display: "front",
       text: trunc(title, 120),
-      x: 5, y: 8,
+      x: 2, y: 8,
       font: "small", color: "#F5F7FAFF",
-      width: badge ? 55 : 66,
+      width: badge ? 52 : 70,
       scroll_rate: 420,
       scroll_start_delay: 900,
       scroll_repeat_delay: 1400 },
@@ -399,8 +394,10 @@ function startBusyBarInput(callbacks: {
     const protobuf = require("protobufjs") as typeof import("protobufjs");
     const root = protobuf.Root.fromJSON({ nested: PROTO_SCHEMA });
     StateType = root.lookupType("BSB_State.State") as unknown as typeof StateType;
-  } catch {
+    console.log("[busybar] protobufjs loaded OK");
+  } catch (err) {
     // protobufjs not available — no physical input, but display still works
+    console.error("[busybar] protobufjs load failed:", err);
     return () => {};
   }
 
@@ -409,6 +406,8 @@ function startBusyBarInput(callbacks: {
     const auth = PASSWORD ? `?x-api-token=${encodeURIComponent(PASSWORD)}` : "";
     return `${base}/api/status/ws${auth}`;
   })();
+
+  console.log("[busybar] connecting WS to", wsUrl.replace(/x-api-token=[^&]+/, "x-api-token=***"));
 
   let ws: WebSocket | null = null;
   let stopped = false;
@@ -423,6 +422,10 @@ function startBusyBarInput(callbacks: {
       return;
     }
     ws.binaryType = "arraybuffer";
+
+    ws.onopen = () => {
+      console.log("[busybar] WS connected");
+    };
 
     ws.onmessage = (ev: MessageEvent) => {
       if (!(ev.data instanceof ArrayBuffer) || !StateType) return;
@@ -449,12 +452,15 @@ function startBusyBarInput(callbacks: {
     };
 
     ws.onclose = (ev: CloseEvent) => {
+      console.log("[busybar] WS closed, code:", ev.code);
       ws = null;
       if (ev.code === 3000) return; // auth failure — don't reconnect
       scheduleReconnect();
     };
 
-    ws.onerror = () => {};
+    ws.onerror = (err: Event) => {
+      console.error("[busybar] WS error:", err);
+    };
   }
 
   function scheduleReconnect(): void {
@@ -477,7 +483,7 @@ function startBusyBarInput(callbacks: {
 // Plugin entry point
 // ---------------------------------------------------------------------------
 
-export default async ({ client }: { client: { permission: { reply: (opts: { requestID: string; reply: PermissionReply }) => Promise<void> } } }) => {
+export default async ({ client }: { client: { postSessionIdPermissionsPermissionId: (opts: { path: { id: string; permissionID: string }; body: { response: PermissionReply } }) => Promise<void> } }) => {
   // Start BUSY Bar WebSocket input listener
   const stopInput = startBusyBarInput({
     onOK: async () => {
@@ -486,7 +492,10 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
       awaitingReply = true;
       const reply = REPLY_OPTIONS[replyIndex] ?? "once";
       try {
-        await client.permission.reply({ requestID: pendingPermission.requestID, reply });
+        await client.postSessionIdPermissionsPermissionId({
+          path: { id: pendingPermission.sessionID, permissionID: pendingPermission.requestID },
+          body: { response: reply },
+        });
       } catch {
         // OpenCode may have already replied / session gone — treat as success
       }
