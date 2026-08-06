@@ -260,7 +260,9 @@ async function runStartupAnimation(): Promise<void> {
   await progressFrame(1.00, true);
   await sleep(120);
 
-  // Frame 6: final idle state — standard display style
+  // Frame 6: clear first, then draw final idle state — clears the progress bar track
+  await clearDisplay();
+  await sleep(50);
   await sendDraw(buildPayload("opencode", "ready", "idle"));
 }
 
@@ -425,6 +427,9 @@ function startBusyBarInput(callbacks: {
 
     ws.onopen = () => {
       console.log("[busybar] WS connected");
+      // For local (USB/LAN) mode the device only streams input events after
+      // receiving this enablement message. Without it no input is ever sent.
+      ws?.send(JSON.stringify({ enable: true }));
     };
 
     ws.onmessage = (ev: MessageEvent) => {
@@ -432,7 +437,7 @@ function startBusyBarInput(callbacks: {
       let obj: { updates?: Array<{ state?: string; input?: { event?: string; buttonEvent?: { button?: number; action?: number }; encoderEvent?: { delta?: number } } }> };
       try {
         const decoded = StateType.decode(new Uint8Array(ev.data));
-        obj = StateType.toObject(decoded, { defaults: false }) as typeof obj;
+        obj = StateType.toObject(decoded, { longs: Number, bytes: Uint8Array, enums: Number, defaults: true }) as typeof obj;
       } catch {
         return;
       }
