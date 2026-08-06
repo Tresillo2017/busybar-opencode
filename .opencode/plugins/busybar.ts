@@ -182,11 +182,14 @@ function buildPayload(
 // Startup animation
 // ---------------------------------------------------------------------------
 //
-// Sequence (total ≈ 700ms):
-//   1-3. A bright scan-line sweeps left→right across the 72px wide display
-//   4.   The scan-line "explodes" into a centred dot grid (···)
-//   5.   "opencode" fades in on row 0, centred
-//   6.   Final idle frame: status dot + "opencode" + "ready"
+// Sequence (total ≈ 530ms):
+//   1. Full-width white 2px bar across the vertical centre
+//   2. Bar "collapses" to the centre — two mirror-image bars closing in
+//   3. "opencode" text appears centred (both rows), no dot
+//   4. Final idle frame: status dot + "opencode" + "ready"
+//
+// Each frame redraws EVERYTHING it wants visible (the API replaces the whole
+// screen on each POST — elements do not accumulate across calls).
 
 async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -195,81 +198,42 @@ async function sleep(ms: number): Promise<void> {
 async function runStartupAnimation(): Promise<void> {
   const W = 72;
   const H = 16;
-  const scanColor = "#FFFFFFFF";
-  const dimColor  = "#444444FF";
-  const accentColor = STATUS_COLORS["running"]!; // bright blue
+  const midY = Math.floor(H / 2) - 1; // y=7 — vertical centre of 16px display
+  const white = "#FFFFFFFF";
+  const blue  = STATUS_COLORS["running"]!; // #36A3FFFF
 
-  // Helper: raw sendDraw with explicit elements (no APP_NAME wrapper needed —
-  // buildPayload adds it; here we build the payload directly)
   const raw = (elements: DrawElement[]): Promise<void> =>
     sendDraw({ application_name: APP_NAME, priority: PRIORITY, elements });
 
-  // --- Frames 1-3: scan-line sweeping in 3 steps ---
-  const segW = Math.floor(W / 3); // 24px each segment
-  for (let i = 0; i < 3; i++) {
-    const x = i * segW;
-    await raw([
-      {
-        type: "rectangle",
-        id: "scan",
-        x,
-        y: Math.floor(H / 2) - 1,
-        width: segW,
-        height: 2,
-        border_width: 0,
-        fill: "solid",
-        fill_colors: [scanColor],
-      },
-    ]);
-    await sleep(80);
-  }
-
-  // --- Frame 4: three dots centred on the scan-line ---
-  // Dots at roughly 1/4, 1/2, 3/4 of the width
-  const dotPositions = [15, 34, 53];
-  await raw(
-    dotPositions.map((x, idx) => ({
-      type: "rectangle" as const,
-      id: `dot${idx}`,
-      x,
-      y: Math.floor(H / 2) - 1,
-      width: 4,
-      height: 4,
-      border_width: 0,
-      fill: "solid" as const,
-      fill_colors: [accentColor],
-    })),
-  );
-  await sleep(120);
-
-  // --- Frame 5: "opencode" appears centred on row 0 ---
-  // "opencode" = 8 chars × 5px ≈ 40px wide → centred x = (72-40)/2 = 16
+  // Frame 1: full-width 2px white bar
   await raw([
-    {
-      type: "text",
-      id: "brand",
-      text: "opencode",
-      x: 16,
-      y: 0,
-      font: "small",
-      color: scanColor,
-    },
-    // Keep the dots but dim them
-    ...dotPositions.map((x, idx) => ({
-      type: "rectangle" as const,
-      id: `dot${idx}`,
-      x,
-      y: Math.floor(H / 2) - 1,
-      width: 4,
-      height: 4,
-      border_width: 0,
-      fill: "solid" as const,
-      fill_colors: [dimColor],
-    })),
+    { type: "rectangle", id: "bar", x: 0, y: midY, width: W, height: 2,
+      border_width: 0, fill: "solid", fill_colors: [white] },
   ]);
-  await sleep(180);
+  await sleep(100);
 
-  // --- Frame 6: final idle state ---
+  // Frame 2: bar collapses — two halves moving toward the centre.
+  // Left half shrinks (right edge moves left), right half shrinks (left edge moves right).
+  // Show them at 40% width so there's clearly a gap in the middle.
+  const halfW = Math.floor(W * 0.4); // 28px each side
+  await raw([
+    { type: "rectangle", id: "bar_l", x: 0, y: midY, width: halfW, height: 2,
+      border_width: 0, fill: "solid", fill_colors: [blue] },
+    { type: "rectangle", id: "bar_r", x: W - halfW, y: midY, width: halfW, height: 2,
+      border_width: 0, fill: "solid", fill_colors: [blue] },
+  ]);
+  await sleep(100);
+
+  // Frame 3: "opencode" centred on row 0, "ready" centred on row 1.
+  // "small" font ≈ 5px/char + 1px gap → "opencode" (8 chars) ≈ 40px wide, centre x=16
+  // "ready" (5 chars) ≈ 25px, centre x=23
+  await raw([
+    { type: "text", id: "brand", text: "opencode", x: 16, y: 0, font: "small", color: white },
+    { type: "text", id: "sub",   text: "ready",    x: 23, y: 9, font: "small", color: blue  },
+  ]);
+  await sleep(130);
+
+  // Frame 4: final idle state — status dot + title + subtitle
   await sendDraw(buildPayload("opencode", "ready", "idle"));
 }
 
