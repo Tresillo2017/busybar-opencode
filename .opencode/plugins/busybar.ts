@@ -146,12 +146,15 @@ function buildPayload(
   subtitle: string,
   statusKey: string,
   todoCount = 0,
+  slotBadge: string | null = null,
 ): DrawPayload {
   const color = STATUS_COLORS[statusKey] ?? STATUS_COLORS["idle"]!;
   // subtitle is used as override label when provided (e.g. "allow? [once]"),
   // otherwise fall back to the standard STATUS_LABELS entry
   const label = subtitle ? subtitle.toUpperCase().slice(0, 14) : (STATUS_LABELS[statusKey] ?? "WAITING");
-  const badge = todoBadge(todoCount);
+  const todoBadgeStr = todoBadge(todoCount);
+  // Right-side badge: todo count takes priority over slot indicator
+  const badge = todoBadgeStr ?? slotBadge;
 
   const elements: DrawElement[] = [
     // Dark background
@@ -176,12 +179,13 @@ function buildPayload(
   ];
 
   if (badge) {
+    const badgeColor = todoBadgeStr ? "#FFCC44FF" : "#888888FF"; // amber for todos, grey for slot
     const badgeX = Math.max(58, 72 - badge.length * 5);
     elements.push({
-      type: "text", id: "todo_badge", display: "front",
+      type: "text", id: "badge", display: "front",
       text: badge,
       x: badgeX, y: 8,
-      font: "small", color: "#FFCC44FF",
+      font: "small", color: badgeColor,
     });
   }
 
@@ -290,11 +294,28 @@ let replyIndex = 0;
 /** Last known session status per sessionID. */
 const sessionStatus = new Map<string, { type: SessionStatusType; title?: string }>();
 
-/** Most-recently active session ID (for display). */
-let activeSessionId: string | null = null;
+/**
+ * Ordered list of known sessionIDs (insertion order = discovery order).
+ * Used to scroll through sessions with encoder/BACK.
+ */
+const sessionOrder: string[] = [];
+
+/**
+ * The session the user is currently viewing.
+ * Defaults to the most-recently-active session.
+ * Manually overridden when the user scrolls with encoder/BACK.
+ */
+let focusedSessionId: string | null = null;
 
 /** Pending todo count per sessionID (pending + in_progress items). */
 const sessionTodoCounts = new Map<string, number>();
+
+/** Register a session in the ordered list if not already present. */
+function registerSession(sessionID: string): void {
+  if (!sessionOrder.includes(sessionID)) {
+    sessionOrder.push(sessionID);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Blinking state for "allow?" animation — REMOVED
@@ -513,19 +534,34 @@ export default async ({ client }: { client: { postSessionIdPermissionsPermission
       await _redrawCurrent();
     },
     onEncoder: async (delta: number) => {
-      if (!pendingPermission || awaitingReply) return;
-      const dir = delta > 0 ? 1 : -1;
-      replyIndex = ((replyIndex + dir) % REPLY_OPTIONS.length + REPLY_OPTIONS.length) % REPLY_OPTIONS.length;
-      // Immediately update the blink label with new choice
-      const reply = REPLY_OPTIONS[replyIndex] ?? "once";
-      await sendDraw(buildPayload(pendingPermission.permission, `allow? [${reply}]`, "pending"));
+      if (pendingPermission && !awaitingReply) {
+        // Permission mode: cycle reply options
+        const dir = delta > 0 ? 1 : -1;
+        replyIndex = ((replyIndex + dir) % REPLY_OPTIONS.length + REPLY_OPTIONS.length) % REPLY_OPTIONS.length;
+        const reply = REPLY_OPTIONS[replyIndex] ?? "once";
+        await sendDraw(buildPayload(pendingPermission.permission, `allow? [${reply}]`, "pending"));
+      } else if (!pendingPermission && sessionOrder.length > 1) {
+        // Normal mode: scroll through sessions
+        const cur = focusedSessionId ? sessionOrder.indexOf(focusedSessionId) : 0;
+        const dir = delta > 0 ? 1 : -1;
+        const next = ((cur + dir) % sessionOrder.length + sessionOrder.length) % sessionOrder.length;
+        focusedSessionId = sessionOrder[next] ?? null;
+        await _redrawCurrent();
+      }
     },
     onBack: () => {
-      // BACK while permission pending = select "reject" (user still needs OK to confirm)
-      if (!pendingPermission || awaitingReply) return;
-      replyIndex = REPLY_OPTIONS.indexOf("reject");
-      const reply = REPLY_OPTIONS[replyIndex] ?? "reject";
-      void sendDraw(buildPayload(pendingPermission.permission, `allow? [${reply}]`, "error"));
+      if (pendingPermission && !awaitingReply) {
+        // BACK while permission pending = select "reject" (user still needs OK to confirm)
+        replyIndex = REPLY_OPTIONS.indexOf("reject");
+        const reply = REPLY_OPTIONS[replyIndex] ?? "reject";
+        void sendDraw(buildPayload(pendingPermission.permission, `allow? [${reply}]`, "error"));
+      } else if (!pendingPermission && sessionOrder.length > 1) {
+        // Normal mode: scroll to previous session
+        const cur = focusedSessionId ? sessionOrder.indexOf(focusedSessionId) : 0;
+        const prev = ((cur - 1) % sessionOrder.length + sessionOrder.length) % sessionOrder.length;
+        focusedSessionId = sessionOrder[prev] ?? null;
+        void _redrawCurrent();
+      }
     },
   });
 
@@ -546,14 +582,17 @@ export default async ({ client }: { client: { postSessionIdPermissionsPermission
   // Helper: redraw current session status (used after clearing permission state)
   // ---------------------------------------------------------------------------
   async function _redrawCurrent(): Promise<void> {
-    if (!activeSessionId) return;
-    const info = sessionStatus.get(activeSessionId);
+    if (!focusedSessionId) return;
+    const info = sessionStatus.get(focusedSessionId);
     if (!info) return;
-    const title = info.title ?? activeSessionId.slice(0, 12);
+    const title = info.title ?? focusedSessionId.slice(0, 12);
     const statusKey = info.type === "busy" ? "running" : info.type === "retry" ? "pending" : "idle";
     const label = info.type === "busy" ? "working" : info.type === "retry" ? "retrying" : "waiting";
-    const todoCount = sessionTodoCounts.get(activeSessionId) ?? 0;
-    await sendDraw(buildPayload(title, label, statusKey, todoCount));
+    const todoCount = sessionTodoCounts.get(focusedSessionId) ?? 0;
+    const slotBadge = sessionOrder.length > 1
+      ? `${sessionOrder.indexOf(focusedSessionId) + 1}/${sessionOrder.length}`
+      : null;
+    await sendDraw(buildPayload(title, label, statusKey, todoCount, slotBadge));
   }
 
   // ---------------------------------------------------------------------------
@@ -571,26 +610,20 @@ export default async ({ client }: { client: { postSessionIdPermissionsPermission
         if (!props) return;
 
         const { sessionID, status } = props;
-        activeSessionId = sessionID;
+        registerSession(sessionID);
         sessionStatus.set(sessionID, { type: status.type, title: props.title });
 
-        // Don't overwrite a pending-permission display for the same session
+        // Auto-focus the most-recently active session unless the user has
+        // manually scrolled away to a different one.
+        if (!focusedSessionId || status.type === "busy") {
+          focusedSessionId = sessionID;
+        }
+
+        // Only redraw if this is the focused session and no permission is pending.
+        if (focusedSessionId !== sessionID) return;
         if (pendingPermission?.sessionID === sessionID) return;
 
-        const title = props.title ?? sessionID.slice(0, 12);
-        let statusKey: string;
-        let label: string;
-        if (status.type === "busy") {
-          statusKey = "running";
-          label = "working";
-        } else if (status.type === "retry") {
-          statusKey = "pending";
-          label = `retry ${status.attempt ?? ""}`.trim();
-        } else {
-          statusKey = "idle";
-          label = "waiting";
-        }
-        await sendDraw(buildPayload(title, label, statusKey, sessionTodoCounts.get(sessionID) ?? 0));
+        await _redrawCurrent();
         return;
       }
 
@@ -599,11 +632,14 @@ export default async ({ client }: { client: { postSessionIdPermissionsPermission
         const props = event.properties as { sessionID: string } | undefined;
         if (!props) return;
         const { sessionID } = props;
+        registerSession(sessionID);
         const prev = sessionStatus.get(sessionID);
         sessionStatus.set(sessionID, { type: "idle", title: prev?.title });
+
+        // Only redraw if focused
+        if (focusedSessionId !== sessionID) return;
         if (pendingPermission?.sessionID === sessionID) return;
-        const title = prev?.title ?? sessionID.slice(0, 12);
-        await sendDraw(buildPayload(title, "waiting", "idle", sessionTodoCounts.get(sessionID) ?? 0));
+        await _redrawCurrent();
         return;
       }
 
@@ -617,7 +653,9 @@ export default async ({ client }: { client: { postSessionIdPermissionsPermission
         } | undefined;
         if (!props) return;
 
-        activeSessionId = props.sessionID;
+        registerSession(props.sessionID);
+        // Permission always steals focus to the asking session
+        focusedSessionId = props.sessionID;
         replyIndex = 0; // default to "once"
         pendingPermission = {
           requestID: props.id,
@@ -678,8 +716,8 @@ export default async ({ client }: { client: { postSessionIdPermissionsPermission
 
           sessionTodoCounts.set(sessionID, remaining);
 
-          // Update active session display if it matches
-          if (sessionID === activeSessionId && pendingPermission?.sessionID !== sessionID) {
+          // Update focused session display if it matches
+          if (sessionID === focusedSessionId && pendingPermission?.sessionID !== sessionID) {
             await _redrawCurrent();
           }
         }
