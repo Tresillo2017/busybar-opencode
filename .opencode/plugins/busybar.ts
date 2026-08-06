@@ -28,6 +28,7 @@ type DrawElement =
   | {
       type: "rectangle";
       id: string;
+      display: "front";
       x: number; y: number;
       width: number; height: number;
       border_width: number;
@@ -37,6 +38,7 @@ type DrawElement =
   | {
       type: "text";
       id: string;
+      display: "front";
       text: string;
       x: number; y: number;
       font: "tiny" | "small";
@@ -154,21 +156,21 @@ function buildPayload(
 
   const elements: DrawElement[] = [
     // Dark background
-    { type: "rectangle", id: "bg",
+    { type: "rectangle", id: "bg", display: "front",
       x: 0, y: 0, width: 72, height: 16,
       border_width: 0, fill: "solid", fill_colors: ["#05070AFF"] },
     // Left signal bar — 3px wide, full height, status colour
-    { type: "rectangle", id: "signal",
+    { type: "rectangle", id: "signal", display: "front",
       x: 0, y: 0, width: 3, height: 16,
       border_width: 0, fill: "solid", fill_colors: [color] },
     // Status label — top row
-    { type: "text", id: "label",
+    { type: "text", id: "label", display: "front",
       text: label,
       x: 5, y: 1,
       font: "tiny", color,
       width: 66 },
     // Session title — bottom row, scrolls if long
-    { type: "text", id: "title",
+    { type: "text", id: "title", display: "front",
       text: trunc(title, 120),
       x: 5, y: 8,
       font: "small", color: "#F5F7FAFF",
@@ -181,7 +183,7 @@ function buildPayload(
   if (badge) {
     const badgeX = Math.max(58, 72 - badge.length * 5);
     elements.push({
-      type: "text", id: "todo_badge",
+      type: "text", id: "todo_badge", display: "front",
       text: badge,
       x: badgeX, y: 8,
       font: "small", color: "#FFCC44FF",
@@ -226,27 +228,27 @@ async function runStartupAnimation(): Promise<void> {
     const filled = Math.round(W * fillFraction);
     const elems: DrawElement[] = [
       // Dark background
-      { type: "rectangle", id: "bg", x: 0, y: 0, width: W, height: 16,
+      { type: "rectangle", id: "bg", display: "front", x: 0, y: 0, width: W, height: 16,
         border_width: 0, fill: "solid", fill_colors: [bg] },
       // Progress track
-      { type: "rectangle", id: "track", x: 0, y: barY, width: W, height: barH,
+      { type: "rectangle", id: "track", display: "front", x: 0, y: barY, width: W, height: barH,
         border_width: 0, fill: "solid", fill_colors: [dim] },
     ];
     if (filled > 0) {
       elems.push(
-        { type: "rectangle", id: "fill", x: 0, y: barY, width: filled, height: barH,
+        { type: "rectangle", id: "fill", display: "front", x: 0, y: barY, width: filled, height: barH,
           border_width: 0, fill: "solid", fill_colors: [blue] },
       );
     }
     if (showText) {
       // Status label row (tiny font, blue)
       elems.push(
-        { type: "text", id: "label", text: "LOADING",
+        { type: "text", id: "label", display: "front", text: "LOADING",
           x: 5, y: 1, font: "tiny", color: blue, width: 66 },
       );
       // Title row (small font, white)
       elems.push(
-        { type: "text", id: "title", text: "opencode",
+        { type: "text", id: "title", display: "front", text: "opencode",
           x: 5, y: 8, font: "small", color: white, width: 66 },
       );
     }
@@ -298,31 +300,12 @@ let activeSessionId: string | null = null;
 const sessionTodoCounts = new Map<string, number>();
 
 // ---------------------------------------------------------------------------
-// Blinking state for "allow?" animation
+// Blinking state for "allow?" animation — REMOVED
+// (Blink timer interfered with encoder selection; static display is cleaner)
 // ---------------------------------------------------------------------------
-let blinkTimer: ReturnType<typeof setInterval> | null = null;
-let blinkOn = true;
-
-function startBlink(permission: PendingPermission): void {
-  stopBlink();
-  blinkOn = true;
-  blinkTimer = setInterval(async () => {
-    blinkOn = !blinkOn;
-    const tool = permission.permission;
-    const reply = REPLY_OPTIONS[replyIndex] ?? "once";
-    if (blinkOn) {
-      await sendDraw(buildPayload(tool, `allow? [${reply}]`, "pending"));
-    } else {
-      await sendDraw(buildPayload(tool, `allow? [${reply}]`, "idle"));
-    }
-  }, 600);
-}
 
 function stopBlink(): void {
-  if (blinkTimer !== null) {
-    clearInterval(blinkTimer);
-    blinkTimer = null;
-  }
+  // No-op: kept for call-site compatibility while blink timer is removed.
 }
 
 // ---------------------------------------------------------------------------
@@ -631,7 +614,6 @@ export default async ({ client }: { client: { permission: { reply: (opts: { requ
 
         const reply = REPLY_OPTIONS[replyIndex] ?? "once";
         await sendDraw(buildPayload(props.permission, `allow? [${reply}]`, "pending"));
-        startBlink(pendingPermission);
         return;
       }
 
